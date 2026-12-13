@@ -136,3 +136,7 @@ class Join:
 NODE_CLASS_MAPPINGS = {'ScrollWeaverPlan':Plan,'ScrollWeaverJoin':Join}
 NODE_DISPLAY_NAME_MAPPINGS = {'ScrollWeaverPlan':'ScrollWeaver · 分段计划','ScrollWeaverJoin':'ScrollWeaver · 智能拼接'}
 
+from . import horizontal
+
+NODE_CLASS_MAPPINGS.update({'ScrollWeaverRightPlan': horizontal.Plan, 'ScrollWeaverRightJoin': horizontal.Join})
+NODE_DISPLAY_NAME_MAPPINGS.update({'ScrollWeaverRightPlan':'ScrollWeaver · 横卷向右续画','ScrollWeaverRightJoin':'ScrollWeaver · 横卷智能拼接'})
