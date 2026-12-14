@@ -37,6 +37,43 @@ def previous_file(series, name, size, step):
     raise ValueError(f'Need {series}_*.png of size {size}. Run the preceding stage or select a file manually.')
 
 
+def _seam_path(cost, height, first_cell, turn_cost):
+    """Trace a connected path on a 4 px grid. cost is indexed by column, row."""
+    scores = cost.numpy().copy()
+    back = np.zeros(scores.shape, dtype=np.int8)
+    for y in range(1, scores.shape[1]):
+        p = np.pad(scores[:,y-1], 1, constant_values=np.inf)
+        options = np.stack([p[:-2]+turn_cost, p[1:-1], p[2:]+turn_cost])
+        back[:,y] = options.argmin(0)-1
+        scores[:,y] += options.min(0)
+    path = [int(scores[:,-1].argmin())]
+    for y in range(scores.shape[1]-1,0,-1):
+        path.append(path[-1]+int(back[path[-1],y]))
+    line = torch.tensor(path[::-1],dtype=torch.float32)[None,None]
+    return torch.nn.functional.interpolate(line,size=height,mode='linear',align_corners=False)[0,0]*4 + first_cell*4 + 2
+
+
+def _continuation_mask(context, samples, pixel_width):
+    # Pick a low-detail corridor BEFORE sampling. A wide grey mask mixes the
+    # same old pixels into the denoised prediction at every diffusion step.
+    F = torch.nn.functional
+    h = context.shape[1]
+    patch = context[:,:,-256:].permute(0,3,1,2)
+    grid = F.avg_pool2d(patch,4)
+    edges = sum(g.abs().mean(1,keepdim=True) for g in torch.gradient(grid,dim=(2,3)))
+    risk = F.avg_pool2d(F.max_pool2d(edges,5,1,2),5,1,2,count_include_pad=False)[0,0].T
+    y = torch.arange(h//4)*4+2
+    guide = 112 + 23*torch.sin(y/91) + 12*torch.sin(y/39)
+    x = torch.arange(16,44)[:,None]*4+2
+    cost = risk[16:44] + .000008*(x-guide).square()
+    lh,lw = samples.shape[-2:]
+    boundary = _seam_path(cost,lh,16,.002) + context.shape[2]-256
+    # Align to the VAE grid. Give each row at most one partially active cell.
+    cell = pixel_width/lw
+    coverage = torch.arange(1,lw+1)[None,:]-boundary[:,None]/cell
+    return coverage.clamp(0,1)[None]
+
+
 class Plan:
     @classmethod
     def INPUT_TYPES(cls):
@@ -79,12 +116,9 @@ class Plan:
         fade = (torch.arange(1,step+1).float()/88).clamp_max(1)[None,None,:,None]
         continuation = torch.lerp(context[:,:,-12:].mean(2,keepdim=True),bank,fade)
         canvas = torch.cat((context,continuation),dim=2)
-        # Stagger the denoise boundary by row so it cannot print a vertical stripe.
-        y = torch.arange(height).float()[:,None]
-        boundary = extra+66+17*torch.sin(y/91)+9*torch.sin(y/39)
-        t = ((torch.arange(width+extra)[None,:]-boundary)/100).clamp(0,1)
-        mask = t.square()*(3-2*t)
-        return {'samples':vae.encode(canvas),'noise_mask':mask[None]},old,prompt,series
+        samples = vae.encode(canvas)
+        mask = _continuation_mask(context,samples,canvas.shape[2])
+        return {'samples':samples,'noise_mask':mask},old,prompt,series
 
 
 
@@ -164,7 +198,7 @@ def stitch_plate(previous, segment):
     # Match a small local exposure shift and taper along the new tile.
     # Estimate VAE colour drift on the locked side only. The old 116..180 px
     # sample included newly invented objects, spreading their colours into a stripe.
-    offset = (aa[:,4:13]-bb[:,4:13]).median(1,keepdim=True).values.clamp(-0.035,0.035)
+    offset = (aa[:,3:12]-bb[:,3:12]).median(1,keepdim=True).values.clamp(-0.035,0.035)
     offset = torch.nn.functional.avg_pool2d(offset[None],(1,45),1,(0,22),count_include_pad=False)
     offset = torch.nn.functional.interpolate(offset,size=(1,new.shape[2]),mode='bilinear',align_corners=False).permute(0,2,3,1)
     falloff = ((416-torch.arange(new.shape[1]))/288).clamp(0,1)
@@ -175,18 +209,13 @@ def stitch_plate(previous, segment):
     cost = (aa-bb).abs().mean(0)
     for t in (aa,bb):
         cost += 0.45 * sum(g.abs().mean(0) for g in torch.gradient(t,dim=(1,2)))
-    # A weak positional prior: allow the path to go around ink contours.
-    cost = cost[16:54].numpy() + 0.000055*(np.arange(38)[:,None]-14)**2
-    back = np.zeros(cost.shape, dtype=np.int32)
-    for x in range(1,cost.shape[1]):
-        p = np.pad(cost[:,x-1],1,constant_values=np.inf)
-        options = np.stack([p[:-2]+0.006,p[1:-1],p[2:]+0.006])
-        back[:,x] = options.argmin(0)-1
-        cost[:,x] += options.min(0)
-    path = [int(cost[:,-1].argmin())]
-    for x in range(cost.shape[1]-1,0,-1):
-        path.append(path[-1]+back[path[-1],x])
-    seam = torch.nn.functional.interpolate(torch.tensor(path[::-1],dtype=torch.float32)[None,None],size=new.shape[2],mode='linear',align_corners=False)[0,0]*4+66
+    # Penalize crossing a narrow line even if its average intensity matches
+    # the other tile. Spread the penalty over the final blending radius.
+    F = torch.nn.functional
+    peak = F.max_pool2d((a-b).abs().amax(-1,keepdim=True).permute(0,3,1,2),4)
+    cost += .32*F.max_pool2d(peak,5,1,2)[0,0]
+    prior = .000055*(torch.arange(12,54)[:,None]-26).square()
+    seam = _seam_path(cost[12:54]+prior,new.shape[2],12,.006)
     delta = torch.arange(OVERLAP)[:,None]-seam
     # Blend broad colour gradients more slowly than fine detail to avoid double contours.
     def ramp(radius):
@@ -194,7 +223,6 @@ def stitch_plate(previous, segment):
         return (t*t*(3-2*t))[None,:,:,None]
     # Three scales: preserve fine silhouettes, blend medium-scale paint,
     # and interpolate only slowly varying illumination across the full band.
-    F = torch.nn.functional
     def difference(ks):
         z = (bb-aa)[None]
         for _ in range(2):
