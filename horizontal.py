@@ -88,7 +88,7 @@ class Plan:
 
 
 
-def balance_join(image, center):
+def balance_join(image, center, *, repair_alpha=None):
     # Repair the broad exposure trough as a separate layer, not by blurring RGB.
     # Estimate illumination on a coarse grid; bright lamps and small fish are outliers.
     F = torch.nn.functional
@@ -127,27 +127,41 @@ def balance_join(image, center):
     lift = F.interpolate(lift,(h,w),mode='bilinear',align_corners=False)
     u = torch.linspace(-1,1,w)[None,None,None,:]
     taper = ((1-u.abs())/.7).clamp(0,1)
-    lift *= taper.square()*(3-2*taper)
+    # Read both banks for statistics, but never retouch the locked context.
+    # At a manual repair the actual curved paint mask defines the allowed area.
+    envelope = taper.square()*(3-2*taper)
+    if repair_alpha is None:
+        x = torch.arange(w)+center-radius
+        gate = ((x-(center-160))/96).clamp(0,1)
+        envelope = envelope * (gate.square()*(3-2*gate))
+    else:
+        half = repair_alpha.shape[2]//2
+        extent = min(half,radius)
+        gate = torch.zeros_like(luma)
+        gate[:,:,:,radius-extent:radius+extent] = repair_alpha[:,:,half-extent:half+extent].permute(0,3,1,2)
+        envelope = envelope * gate
+    lift *= envelope
     # Multiplicative correction preserves black silhouettes, hue and high-frequency texture.
     base = F.interpolate(coarse,(h,w),mode='bilinear',align_corners=False)
     gain = (lift/(base+.035)).clamp_max(.7)
     protect = ((.8-luma)/.45).clamp(0,1)*((luma-.012)/.055).clamp(0,1)
     # Do not stack both corrections on an already compensated trough.
     flat = F.interpolate(smooth,(h,w),mode='bilinear',align_corners=False)
-    weight = taper.square()*(3-2*taper)*protect*flat*(1-lift/.045).clamp(0,1)
+    weight = envelope*protect*flat*(1-lift/.045).clamp(0,1)
     roi.copy_((rgb*(1+gain*protect)+stripe*weight).clamp(0,1).permute(0,2,3,1))
     return image
 
 
 OVERLAP = 256
-def stitch_plate(old, new):
+def stitch_plate(previous, segment):
+    old, new = previous.transpose(1,2), segment.transpose(1,2)
     # Minimum-error path through the partially denoised overlap, at quarter resolution.
     a = old[:,-OVERLAP:]
     b = new[:,:OVERLAP]
     def pool(t):
         return torch.nn.functional.avg_pool2d(t.permute(0,3,1,2),4)[0]
     aa, bb = pool(a), pool(b)
-    # Match small local exposure shifts only; taper to untouched pixels below the overlap.
+    # Match a small local exposure shift and taper along the new tile.
     # Estimate VAE colour drift on the locked side only. The old 116..180 px
     # sample included newly invented objects, spreading their colours into a stripe.
     offset = (aa[:,4:13]-bb[:,4:13]).median(1,keepdim=True).values.clamp(-0.035,0.035)
@@ -189,17 +203,26 @@ def stitch_plate(old, new):
     mid,low = difference(3),difference(13)
     light = ((torch.arange(OVERLAP).float()-44)/208).clamp(0,1)
     light = (light.square()*(3-2*light))[None,:,None,None]
-    # Fine edges use a near-hard cut. Broad transparent blending can erase
-    # a wing tip when the source side contains only smooth water.
+    # An RGB offset alone is not a contour. Look for spatial variation of
+    # the difference in a neighbourhood, so a smooth sky never gets a hard cut.
+    change = (bb-aa)[None]
+    spread = F.max_pool2d(change,9,1,4) + F.max_pool2d(-change,9,1,4)
+    spread = F.avg_pool2d(spread.amax(1,keepdim=True),5,1,2,count_include_pad=False)
+    spread = F.interpolate(spread,size=a.shape[1:3],mode='bilinear',align_corners=False)
+    texture = ((spread.permute(0,2,3,1)-.035)/.105).clamp(0,1)
+    texture = texture.square()*(3-2*texture)
     contrast = (a-b).abs().amax(-1,keepdim=True)
-    edge = ((contrast-.045)/.14).clamp(0,1)
+    edge = ((contrast-.045)/.14).clamp(0,1)*texture
     sharp = torch.lerp(ramp(8),ramp(2),edge)
     soft = torch.lerp(ramp(30),sharp,edge)
-    # Suppress halos when a new object exists in only one of the two tiles.
     agreement = 1/(1+((mid-low).abs().mean(-1,keepdim=True)/.055).square())
     correction = (mid*(soft-sharp)+low*(light-soft))*agreement*(1-edge)
-    mixed = torch.lerp(a,b,sharp) + correction.clamp(-.065,.065)
-    return torch.cat([old[:,:-OVERLAP],mixed.clamp(0,1),new[:,OVERLAP:]],1)
+    detailed = torch.lerp(a,b,sharp) + correction.clamp(-.065,.065)
+    mixed = torch.lerp(torch.lerp(a,b,light),detailed,texture)
+    # Assemble along the original width. Transposing a full accumulated canvas
+    # back to contiguous NHWC would otherwise copy the entire scroll twice.
+    return torch.cat([old[:,:-OVERLAP].transpose(1,2),mixed.clamp(0,1).transpose(1,2),
+                      new[:,OVERLAP:].transpose(1,2)],2)
 
 
 
@@ -219,8 +242,8 @@ class Join:
         if segment.shape[2] < 768: raise ValueError('Expected at least 512 pixels plus 256 context pixels')
         if previous_scroll.shape[1]!=segment.shape[1]: raise ValueError('Tile height changed')
         segment = segment[:,:,256:]
-        joined = stitch_plate(previous_scroll.cpu().float().transpose(1,2),segment.cpu().float().transpose(1,2)).transpose(1,2).contiguous()
-        # Identical overlap means there is no generated mismatch to correct.
-        if torch.equal(previous_scroll[:,:,-OVERLAP:].cpu(),segment[:,:,:OVERLAP].cpu()):
-            return (joined,)
+        previous_scroll, segment = previous_scroll.cpu().float(), segment.cpu().float()
+        if torch.equal(previous_scroll[:,:,-OVERLAP:],segment[:,:,:OVERLAP]):
+            return (torch.cat((previous_scroll,segment[:,:,OVERLAP:]),2),)
+        joined = stitch_plate(previous_scroll,segment)
         return (balance_join(joined,previous_scroll.shape[2]-OVERLAP+160),)
